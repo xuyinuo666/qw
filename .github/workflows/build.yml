@@ -1,0 +1,124 @@
+name: build-ipa
+
+on:
+  workflow_dispatch:
+    inputs:
+      ipa_url:
+        description: '脱壳企业微信 IPA 的下载地址（直链）'
+        required: false
+      app_binary:
+        description: '主二进制文件名（默认自动探测，填了则用填的，如 wework）'
+        required: false
+        default: ''
+      sign_mode:
+        description: '签名模式：adhoc=占位签名（下载后用 AltStore/Sideloadly 本地重签），cert=用 Secrets 证书直接签好'
+        required: false
+        default: 'adhoc'
+
+# 证书/描述文件走 Secrets（base64）：
+#   P12_BASE64             证书 .p12 的 base64
+#   P12_PASSWORD           证书密码
+#   MOBILEPROVISION_BASE64 描述文件 .mobileprovision 的 base64
+#   IPA_URL                可选：不填 input 时回退到这个固定地址
+
+jobs:
+  build:
+    runs-on: macos-14
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: 解析 IPA 地址
+        id: ipa
+        run: |
+          URL="${{ inputs.ipa_url }}"
+          if [ -z "$URL" ]; then URL="${{ secrets.IPA_URL }}"; fi
+          if [ -z "$URL" ]; then echo "::error::未提供 IPA 地址"; exit 1; fi
+          echo "url=$URL" >> "$GITHUB_OUTPUT"
+
+      - name: 下载并解压 IPA
+        run: |
+          curl -fL --retry 3 -o wework.ipa "${{ steps.ipa.outputs.url }}"
+          ls -lh wework.ipa
+          rm -rf extracted && mkdir extracted
+          unzip -q wework.ipa -d extracted
+          # 定位 .app（可能嵌套在 Payload 里）
+          APP=$(find extracted -name "*.app" -type d | head -1)
+          if [ -z "$APP" ]; then echo "::error::未找到 .app"; find extracted; exit 1; fi
+          echo "APP=$APP" >> "$GITHUB_ENV"
+          echo "找到 App: $APP"
+
+      - name: 校验脱壳完整性（检查是否有加密段）
+        run: |
+          APP="${{ env.APP }}"
+          BIN_NAME="${{ inputs.app_binary }}"
+          if [ -z "$BIN_NAME" ]; then
+            BIN_NAME=$(plutil -extract CFBundleExecutable raw "$APP/Info.plist" 2>/dev/null | tr -d '"' | tr -d '\n' || true)
+          fi
+          if [ -z "$BIN_NAME" ]; then BIN_NAME="wework"; fi
+          echo "主二进制: $BIN_NAME"
+          echo "BIN_NAME=$BIN_NAME" >> "$GITHUB_ENV"
+          # cryptid 为 0 表示已脱壳；非 0 说明还有加密段
+          CRYPTID=$(otool -l "$APP/$BIN_NAME" | grep -A4 LC_ENCRYPTION_INFO_64 | grep cryptid | awk '{print $2}' | head -1)
+          echo "cryptid=$CRYPTID"
+          if [ "$CRYPTID" != "0" ] && [ -n "$CRYPTID" ]; then
+            echo "::warning::二进制可能未完全脱壳 (cryptid=$CRYPTID)，注入可能失败"
+          fi
+
+      - name: 编译注入 dylib（探测版）
+        run: |
+          SDK=$(xcrun -sdk iphoneos --show-sdk-path)
+          xcrun -sdk iphoneos clang -arch arm64 -dynamiclib -fobjc-arc \
+            -isysroot "$SDK" -mios-version-min=13.0 \
+            -framework Foundation -framework UIKit \
+            -o libSnatch.dylib \
+            dylib/Tweak.mm dylib/fishhook.c
+          file libSnatch.dylib
+          ls -lh libSnatch.dylib
+
+      - name: 编译 insert_dylib
+        run: |
+          if ! command -v insert_dylib >/dev/null; then
+            git clone --depth 1 https://github.com/Tyilo/insert_dylib /tmp/insert_dylib
+            cd /tmp/insert_dylib
+            cmake . >/dev/null && make >/dev/null
+            sudo cp insert_dylib /usr/local/bin/
+          fi
+          insert_dylib --version || true
+
+      - name: 注入 dylib
+        run: |
+          APP="${{ env.APP }}"
+          BIN_NAME="${{ env.BIN_NAME }}"
+          cp libSnatch.dylib "$APP/libSnatch.dylib"
+          cd "$APP"
+          insert_dylib --all-yes --inplace --strip-codesig \
+            "@executable_path/libSnatch.dylib" "$BIN_NAME"
+          # 确认 load command 已写入
+          otool -L "$BIN_NAME" | grep -i snatch
+
+      - name: 重签名
+        run: bash scripts/resign.sh
+        env:
+          MODE: ${{ inputs.sign_mode }}
+          P12_BASE64: ${{ secrets.P12_BASE64 }}
+          P12_PASSWORD: ${{ secrets.P12_PASSWORD }}
+          MOBILEPROVISION_BASE64: ${{ secrets.MOBILEPROVISION_BASE64 }}
+
+      - name: 打包 IPA
+        run: |
+          APP="${{ env.APP }}"
+          APP_NAME=$(basename "$APP")
+          rm -rf Payload && mkdir Payload
+          cp -R "$APP" "Payload/$APP_NAME"
+          zip -qry WeworkSnatch.ipa Payload
+          ls -lh WeworkSnatch.ipa
+
+      - name: 上传 IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: WeworkSnatch
+          path: WeworkSnatch.ipa
+          retention-days: 7

@@ -79,7 +79,7 @@ jobs:
           SDK=$(xcrun -sdk iphoneos --show-sdk-path)
           xcrun -sdk iphoneos clang -arch arm64 -dynamiclib -fobjc-arc \
             -isysroot "$SDK" -mios-version-min=13.0 \
-            -install_name @executable_path/libSnatch.dylib \
+            -install_name @executable_path/Frameworks/libSnatch.dylib \
             -framework Foundation -framework UIKit -lc++ \
             -o libSnatch.dylib \
             dylib/Tweak.mm dylib/fishhook.c
@@ -99,10 +99,11 @@ jobs:
         run: |
           APP="${{ env.APP }}"
           BIN_NAME="${{ env.BIN_NAME }}"
-          cp libSnatch.dylib "$APP/libSnatch.dylib"
+          mkdir -p "$APP/Frameworks"
+          cp libSnatch.dylib "$APP/Frameworks/libSnatch.dylib"
           cd "$APP"
           insert_dylib --all-yes --inplace --strip-codesig \
-            "@executable_path/libSnatch.dylib" "$BIN_NAME"
+            "@executable_path/Frameworks/libSnatch.dylib" "$BIN_NAME"
           # 确认 load command 已写入
           otool -L "$BIN_NAME" | grep -i snatch
 

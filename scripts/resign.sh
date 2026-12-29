@@ -55,23 +55,28 @@ EOF
   cp embedded.mobileprovision "$APP/embedded.mobileprovision"
 fi
 
-echo "==> 自底向上签名：frameworks / dylibs / bundles"
+echo "==> 清理扩展属性"
+xattr -cr "$APP" 2>/dev/null || true
+
+echo "==> 1/4 签名所有 dylib"
 while IFS= read -r -d '' f; do
-  codesign --force --sign "$IDENTITY" "$f" >/dev/null 2>&1 || true
-done < <(find "$APP" \( -name "*.framework" -o -name "*.dylib" -o -name "*.bundle" \) -type d -print0 2>/dev/null || true)
-find "$APP" -name "*.dylib" -type f -print0 2>/dev/null | while IFS= read -r -d '' f; do
-  codesign --force --sign "$IDENTITY" "$f" >/dev/null 2>&1 || true
-done
+  echo "  sign dylib: $f"
+  codesign --force --sign "$IDENTITY" "$f"
+done < <(find "$APP" -type f -name "*.dylib" -print0)
 
-echo "==> 签名 appex 扩展"
-find "$APP" -name "*.appex" -type d -print0 2>/dev/null | while IFS= read -r -d '' ex; do
-  find "$ex" \( -name "*.framework" -o -name "*.dylib" \) -print0 2>/dev/null | while IFS= read -r -d '' f; do
-    codesign --force --sign "$IDENTITY" "$f" >/dev/null 2>&1 || true
-  done
-  codesign --force --sign "$IDENTITY" "$ex" >/dev/null 2>&1 || true
-done
+echo "==> 2/4 自底向上签名所有 framework（不触碰纯资源 .bundle）"
+while IFS= read -r -d '' f; do
+  echo "  sign framework: $f"
+  codesign --force --sign "$IDENTITY" "$f"
+done < <(find "$APP" -depth -type d -name "*.framework" -print0)
 
-echo "==> 签名主 App"
+echo "==> 3/4 签名所有 appex 扩展"
+while IFS= read -r -d '' ex; do
+  echo "  sign appex: $ex"
+  codesign --force --sign "$IDENTITY" "$ex"
+done < <(find "$APP" -depth -type d -name "*.appex" -print0)
+
+echo "==> 4/4 签名主 App"
 if [ "$MODE" = "adhoc" ]; then
   codesign --force --sign "$IDENTITY" "$APP"
 else
@@ -79,6 +84,6 @@ else
 fi
 
 echo "==> 验证签名"
-codesign --verify --verbose=2 "$APP" 2>&1 | tail -3 || true
+codesign --verify --deep --strict --verbose=2 "$APP" 2>&1 | tail -5 || true
 
 echo "==> 完成（$MODE）"

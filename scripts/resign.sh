@@ -6,6 +6,7 @@
 #            或 "cert"（用 Secrets 里的付费证书直接签好，可装）
 # cert 模式额外依赖：P12_BASE64 / P12_PASSWORD / MOBILEPROVISION_BASE64
 set -euo pipefail
+trap 'echo "::error::resign.sh 失败于第 ${LINENO} 行 (exit=$?): ${BASH_COMMAND}"' ERR
 
 APP="${APP:?缺少 APP 路径}"
 MODE="${MODE:-adhoc}"
@@ -59,8 +60,13 @@ sign_item() {
   local target="$1"
   shift
   local err
-  if ! err=$(codesign --force --sign "$IDENTITY" "$@" "$target" 2>&1); then
-    # 压平换行方便 GitHub Actions annotation 显示完整报错
+  local rc=0
+  if [ $# -gt 0 ]; then
+    err=$(codesign --force --sign "$IDENTITY" "$@" "$target" 2>&1) || rc=$?
+  else
+    err=$(codesign --force --sign "$IDENTITY" "$target" 2>&1) || rc=$?
+  fi
+  if [ "$rc" -ne 0 ]; then
     local oneline
     oneline=$(printf '%s' "$err" | tr '\n' ' ' | sed 's/  */ /g')
     if [ "$MODE" = "adhoc" ]; then

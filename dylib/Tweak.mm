@@ -1,10 +1,11 @@
-// Tweak.mm —— 企业微信 5.0.16 自动抢红包注入 dylib（非越狱自签可用）
+// Tweak.mm —— 企业微信 5.0.16 自动抢红包注入 dylib v2.0（极速打磨版）
 // 适配验证版本：com.tencent.ww 5.0.16 (Build 243893)
-// 功能：
-//   1. 自动监听新到达的红包消息（支持会话内与首页消息列表，自动过滤历史消息并去重）
-//   2. 自动触发拆红包（支持延迟配置、抢/跳过自己发的红包）
-//   3. 静默模式（不弹拆包窗、不弹手慢了窗、不播音效、不跳详情页；手动点红包不受影响）
-//   4. 悬浮控制球（可拖动、可隐藏；隐藏后三指双击屏幕随时呼出设置与实时日志）
+// 特性：
+//   1. 0ms 极速派发：Hook WWKMessage -p_parseHongBaoMessage: / -setIsNewAdded:，零延迟发起抢包
+//   2. 多层防误抢：启动宽限 + 进会话宽限 + hongbaoID 日期过滤（自动跳过非当日历史包）+ 持久化去重
+//   3. 精准静默模式：仅拦截正在自动抢的那一笔（不弹窗、不播音效、不跳详情页），手点任意红包立即正常弹出
+//   4. 顶部轻提示 Toast：静默抢到红包后顶部轻提示耗时，不打断当前操作（可在菜单开关）
+//   5. 悬浮控制球（🧧）：自动置顶保活无需重启、可拖动贴边、可隐藏（隐藏后三指双击屏幕呼出）
 
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
@@ -16,6 +17,7 @@
 
 static NSString *const kPrefEnabled   = @"Snatch_Enabled";
 static NSString *const kPrefSilent    = @"Snatch_Silent";
+static NSString *const kPrefToast     = @"Snatch_Toast";
 static NSString *const kPrefGrabSelf  = @"Snatch_GrabSelf";
 static NSString *const kPrefDelayMs   = @"Snatch_DelayMs";
 static NSString *const kPrefShowFab   = @"Snatch_ShowFab";
@@ -31,6 +33,7 @@ static __weak id gCurrentConvVC = nil;
 static NSMutableSet<NSString *> *gSeenHongBaoIDs = nil;
 static NSMutableSet<NSString *> *gSnatchingHongBaoIDs = nil;
 static NSMutableDictionary<NSString *, id> *gHeldBubbleViews = nil;
+static NSMutableDictionary<NSString *, NSNumber *> *gStartTimes = nil;
 static NSMutableArray<NSString *> *gLogLines = nil;
 static NSInteger gSnatchedCount = 0;
 
@@ -61,12 +64,26 @@ static void setPrefDelayMs(NSInteger ms) {
 
 static BOOL isEnabled(void)  { return prefBool(kPrefEnabled, YES); }
 static BOOL isSilent(void)   { return prefBool(kPrefSilent, YES); }
+static BOOL isToastOn(void)  { return prefBool(kPrefToast, YES); }
 static BOOL isGrabSelf(void) { return prefBool(kPrefGrabSelf, YES); }
 static BOOL isShowFab(void)  { return prefBool(kPrefShowFab, YES); }
 
-static BOOL isInAutoSnatchWindow(double seconds) {
+static BOOL hasActiveAutoSnatch(double maxSeconds) {
     if (gLastAutoTriggerTime <= 0) return NO;
-    return (CFAbsoluteTimeGetCurrent() - gLastAutoTriggerTime) < seconds;
+    if ((CFAbsoluteTimeGetCurrent() - gLastAutoTriggerTime) >= maxSeconds) return NO;
+    @synchronized(gSnatchingHongBaoIDs) {
+        return gSnatchingHongBaoIDs.count > 0;
+    }
+}
+
+static long long elapsedMsForHB(NSString *hbID) {
+    if (hbID.length == 0) return -1;
+    NSNumber *t = nil;
+    @synchronized(gStartTimes) {
+        t = gStartTimes[hbID];
+    }
+    if (!t) return -1;
+    return (long long)((CFAbsoluteTimeGetCurrent() - [t doubleValue]) * 1000.0);
 }
 
 #pragma mark - Logger
@@ -88,7 +105,7 @@ static void slog(NSString *fmt, ...) {
 
     @synchronized(gLogLines) {
         [gLogLines addObject:line];
-        if (gLogLines.count > 80) {
+        if (gLogLines.count > 100) {
             [gLogLines removeObjectAtIndex:0];
         }
     }
@@ -110,7 +127,35 @@ static NSString *allLogsText(void) {
     }
 }
 
-#pragma mark - Seen IDs Persistence
+#pragma mark - Date Filter & Seen IDs Persistence
+
+// 企微红包 ID 格式示例：1000040501 20261229 5043477519440（第 10~17 位为 YYYYMMDD）
+static BOOL isOldDateHongBaoID(NSString *hbID) {
+    if (hbID.length < 18) return NO;
+    NSString *datePart = [hbID substringWithRange:NSMakeRange(10, 8)];
+    if (![datePart hasPrefix:@"20"]) return NO;
+    for (NSUInteger i = 0; i < 8; i++) {
+        unichar c = [datePart characterAtIndex:i];
+        if (c < '0' || c > '9') return NO;
+    }
+
+    static NSDateFormatter *dayFmt = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        dayFmt = [[NSDateFormatter alloc] init];
+        dayFmt.dateFormat = @"yyyyMMdd";
+    });
+    NSDate *now = [NSDate date];
+    NSString *todayStr = [dayFmt stringFromDate:now];
+    if ([datePart isEqualToString:todayStr]) return NO;
+
+    // 跨零点 10 分钟内兼容昨天日期，避免 23:59 发包 00:00 到达被误过滤
+    NSDate *tenMinAgo = [now dateByAddingTimeInterval:-600.0];
+    NSString *recentStr = [dayFmt stringFromDate:tenMinAgo];
+    if ([datePart isEqualToString:recentStr]) return NO;
+
+    return YES;
+}
 
 static void persistSeenIDs(void) {
     @synchronized(gSeenHongBaoIDs) {
@@ -119,6 +164,19 @@ static void persistSeenIDs(void) {
             arr = [arr subarrayWithRange:NSMakeRange(arr.count - 400, 400)];
         }
         [[NSUserDefaults standardUserDefaults] setObject:arr forKey:kPrefSeenIDs];
+    }
+}
+
+static void finishTrackingHB(NSString *hbID) {
+    if (hbID.length == 0) return;
+    @synchronized(gHeldBubbleViews) {
+        [gHeldBubbleViews removeObjectForKey:hbID];
+    }
+    @synchronized(gSnatchingHongBaoIDs) {
+        [gSnatchingHongBaoIDs removeObject:hbID];
+    }
+    @synchronized(gStartTimes) {
+        [gStartTimes removeObjectForKey:hbID];
     }
 }
 
@@ -142,24 +200,26 @@ static BOOL hookInstanceMethod(Class cls, SEL sel, IMP newIMP, IMP *outOrigIMP) 
     return YES;
 }
 
-#pragma mark - UI Helpers
+#pragma mark - UI Helpers & Top Toast
 
 static UIWindow *mainAppWindow(void) {
-    id<UIApplicationDelegate> delegate = [UIApplication sharedApplication].delegate;
-    if ([delegate respondsToSelector:@selector(window)]) {
-        UIWindow *w = delegate.window;
-        if (w) return w;
-    }
     if (@available(iOS 13.0, *)) {
         for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
             if (scene.activationState != UISceneActivationStateForegroundActive) continue;
             if (![scene isKindOfClass:[UIWindowScene class]]) continue;
             UIWindowScene *ws = (UIWindowScene *)scene;
             for (UIWindow *w in ws.windows) {
-                if (w.isKeyWindow && !w.hidden) return w;
+                if (w.isKeyWindow && !w.hidden && w.windowLevel == UIWindowLevelNormal) return w;
             }
-            if (ws.windows.firstObject) return ws.windows.firstObject;
+            for (UIWindow *w in ws.windows) {
+                if (!w.hidden && w.windowLevel == UIWindowLevelNormal && w.rootViewController) return w;
+            }
         }
+    }
+    id<UIApplicationDelegate> delegate = [UIApplication sharedApplication].delegate;
+    if ([delegate respondsToSelector:@selector(window)]) {
+        UIWindow *w = delegate.window;
+        if (w) return w;
     }
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
@@ -179,6 +239,20 @@ static UIViewController *topViewController(void) {
     return top;
 }
 
+static void bringFabToFront(void) {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{ bringFabToFront(); });
+        return;
+    }
+    if (!gFabButton) return;
+    UIWindow *win = mainAppWindow();
+    if (!win) return;
+    if (gFabButton.superview != win) {
+        [win addSubview:gFabButton];
+    }
+    [win bringSubviewToFront:gFabButton];
+}
+
 static void updateFabAppearance(void) {
     dispatch_async(dispatch_get_main_queue(), ^{
         if (!gFabButton) return;
@@ -186,6 +260,50 @@ static void updateFabAppearance(void) {
         gFabDot.backgroundColor = isEnabled()
             ? [UIColor colorWithRed:0.18 green:0.80 blue:0.44 alpha:1.0]
             : [UIColor colorWithWhite:0.6 alpha:1.0];
+        bringFabToFront();
+    });
+}
+
+static void showTopToast(NSString *text) {
+    if (!isToastOn() || text.length == 0) return;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        UIWindow *win = mainAppWindow();
+        if (!win) return;
+
+        CGFloat topInset = 48.0;
+        if (@available(iOS 11.0, *)) {
+            topInset = MAX(48.0, win.safeAreaInsets.top + 8.0);
+        }
+
+        UILabel *label = [[UILabel alloc] init];
+        label.text = text;
+        label.textColor = [UIColor whiteColor];
+        label.font = [UIFont systemFontOfSize:13.0 weight:UIFontWeightMedium];
+        label.textAlignment = NSTextAlignmentCenter;
+        label.backgroundColor = [UIColor colorWithRed:0.12 green:0.12 blue:0.14 alpha:0.86];
+        label.layer.cornerRadius = 16.0;
+        label.layer.masksToBounds = YES;
+        label.userInteractionEnabled = NO;
+
+        CGSize fit = [label sizeThatFits:CGSizeMake(win.bounds.size.width - 48.0, 32.0)];
+        CGFloat w = MIN(win.bounds.size.width - 32.0, fit.width + 28.0);
+        CGFloat h = 32.0;
+        label.frame = CGRectMake((win.bounds.size.width - w) * 0.5, topInset - 12.0, w, h);
+        label.alpha = 0.0;
+
+        [win addSubview:label];
+        [UIView animateWithDuration:0.2 animations:^{
+            label.alpha = 1.0;
+            label.frame = CGRectMake((win.bounds.size.width - w) * 0.5, topInset, w, h);
+        } completion:^(BOOL finished) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                [UIView animateWithDuration:0.25 animations:^{
+                    label.alpha = 0.0;
+                } completion:^(BOOL done) {
+                    [label removeFromSuperview];
+                }];
+            });
+        }];
     });
 }
 
@@ -194,16 +312,20 @@ static void updateFabAppearance(void) {
 static void triggerSnatchForMessage(id wkMessage, NSString *hbID, NSString *wishing) {
     if (!wkMessage || hbID.length == 0) return;
 
-    // 延迟 50ms 到主线程，确保 WWKMessage 完整构造完毕后再访问其底层 model::Message
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(50 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+    // 0ms 立即派发到主线程（下一次 RunLoop 时 WWKMessage 构造已返回，无额外等待）
+    dispatch_async(dispatch_get_main_queue(), ^{
         @try {
             Class bubbleCls = NSClassFromString(@"WWKConversationRedEnvelopesBubbleView");
             if (!bubbleCls) {
                 slog(@"错误：WWKConversationRedEnvelopesBubbleView 不存在");
+                finishTrackingHB(hbID);
                 return;
             }
             id bubbleView = [[bubbleCls alloc] init];
-            if (!bubbleView) return;
+            if (!bubbleView) {
+                finishTrackingHB(hbID);
+                return;
+            }
 
             SEL setMsgSel = sel_registerName("setMessage:");
             SEL setDelSel = sel_registerName("setDelegate:");
@@ -223,23 +345,19 @@ static void triggerSnatchForMessage(id wkMessage, NSString *hbID, NSString *wish
             }
             gLastAutoTriggerTime = CFAbsoluteTimeGetCurrent();
 
-            slog(@"触发抢包 id=%@ wishing=%@ convVC=%@", hbID, wishing ?: @"", convVC ? @"有" : @"无");
+            slog(@"触发抢包 id=%@ (+%lldms) convVC=%@", hbID, elapsedMsForHB(hbID), convVC ? @"有" : @"无");
 
             if ([bubbleView respondsToSelector:clickSel]) {
                 ((void (*)(id, SEL))objc_msgSend)(bubbleView, clickSel);
             }
 
-            // 30 秒兜底释放，避免网络超时导致内存泄漏
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(30.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                @synchronized(gHeldBubbleViews) {
-                    [gHeldBubbleViews removeObjectForKey:hbID];
-                }
-                @synchronized(gSnatchingHongBaoIDs) {
-                    [gSnatchingHongBaoIDs removeObject:hbID];
-                }
+            // 15 秒兜底释放，避免网络超时导致内存泄漏或影响手点红包
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(15.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                finishTrackingHB(hbID);
             });
         } @catch (NSException *e) {
             slog(@"triggerSnatch 异常: %@", e);
+            finishTrackingHB(hbID);
         }
     });
 }
@@ -253,6 +371,7 @@ static void hook_convVC_viewWillAppear(id self, SEL _cmd, BOOL animated) {
     if (orig_convVC_viewWillAppear) {
         orig_convVC_viewWillAppear(self, _cmd, animated);
     }
+    bringFabToFront();
 }
 
 #pragma mark - Hook 2: WWKMessage -p_parseHongBaoMessage: & -setIsNewAdded:
@@ -289,6 +408,14 @@ static void handleRedEnvelopeMessage(id wkMsg, BOOL forceNew) {
         }
         if (alreadySeen) return;
 
+        // 过滤非当日历史红包（零网络开销）
+        if (!forceNew && isOldDateHongBaoID(hbID)) {
+            @synchronized(gSeenHongBaoIDs) {
+                [gSeenHongBaoIDs addObject:hbID];
+            }
+            return;
+        }
+
         // 刚点进聊天的前 1.2 秒是加载本地历史消息窗口，除非明确标记 isNewAdded，否则跳过并记入已见
         BOOL isNew = forceNew;
         SEL newSel = sel_registerName("isNewAdded");
@@ -323,12 +450,15 @@ static void handleRedEnvelopeMessage(id wkMsg, BOOL forceNew) {
             return;
         }
 
-        // 标记为已见 & 正在自动抢
+        // 标记为已见 & 正在自动抢 & 记录起始时间戳
         @synchronized(gSeenHongBaoIDs) {
             [gSeenHongBaoIDs addObject:hbID];
         }
         @synchronized(gSnatchingHongBaoIDs) {
             [gSnatchingHongBaoIDs addObject:hbID];
+        }
+        @synchronized(gStartTimes) {
+            gStartTimes[hbID] = @(now);
         }
         persistSeenIDs();
 
@@ -365,7 +495,7 @@ static const void *kOpenedAssocKey = &kOpenedAssocKey;
 
 static void (*orig_openWin_makeKeyWindow)(id, SEL) = NULL;
 static void hook_openWin_makeKeyWindow(id self, SEL _cmd) {
-    if (isEnabled() && isSilent() && isInAutoSnatchWindow(10.0)) {
+    if (isEnabled() && isSilent() && hasActiveAutoSnatch(8.0)) {
         UIWindow *w = (UIWindow *)self;
         w.alpha = 0.0;
         w.hidden = YES;
@@ -376,7 +506,7 @@ static void hook_openWin_makeKeyWindow(id self, SEL _cmd) {
 
 static void (*orig_openWin_makeKeyAndVisible)(id, SEL) = NULL;
 static void hook_openWin_makeKeyAndVisible(id self, SEL _cmd) {
-    if (isEnabled() && isSilent() && isInAutoSnatchWindow(10.0)) {
+    if (isEnabled() && isSilent() && hasActiveAutoSnatch(8.0)) {
         UIWindow *w = (UIWindow *)self;
         w.alpha = 0.0;
         w.hidden = YES;
@@ -387,7 +517,7 @@ static void hook_openWin_makeKeyAndVisible(id self, SEL _cmd) {
 
 static void (*orig_openWin_playVoice)(id, SEL) = NULL;
 static void hook_openWin_playVoice(id self, SEL _cmd) {
-    if (isEnabled() && isSilent() && isInAutoSnatchWindow(15.0)) {
+    if (isEnabled() && isSilent() && hasActiveAutoSnatch(12.0)) {
         return;
     }
     if (orig_openWin_playVoice) orig_openWin_playVoice(self, _cmd);
@@ -413,16 +543,28 @@ static void hook_openWin_setQyhbSubType(id self, SEL _cmd, unsigned int subType)
         hbID = ((id (*)(id, SEL))objc_msgSend)(self, idSel);
     }
 
-    BOOL isAutoTarget = isInAutoSnatchWindow(12.0);
+    // 精准按 hongbaoID 判定是否为自动抢包触发（不再误伤手动点击的旧红包）
+    BOOL isAutoTarget = NO;
     if (hbID.length > 0) {
         @synchronized(gSnatchingHongBaoIDs) {
-            if ([gSnatchingHongBaoIDs containsObject:hbID]) isAutoTarget = YES;
+            isAutoTarget = [gSnatchingHongBaoIDs containsObject:hbID];
         }
     }
 
-    slog(@"拆包窗就绪 id=%@ status=%u subType=%u auto=%d", hbID ?: @"", status, subType, isAutoTarget);
+    slog(@"拆包窗就绪 id=%@ status=%u auto=%d (+%lldms)", hbID ?: @"", status, isAutoTarget, elapsedMsForHB(hbID));
 
-    if (!isAutoTarget) return;
+    if (!isAutoTarget) {
+        // 手动点开的红包如果之前在并发静默期内被隐藏，立即恢复可见
+        UIWindow *w = (UIWindow *)self;
+        if (w.hidden || w.alpha < 0.5) {
+            w.alpha = 1.0;
+            w.hidden = NO;
+            if (orig_openWin_makeKeyAndVisible) {
+                orig_openWin_makeKeyAndVisible(self, sel_registerName("makeKeyAndVisible"));
+            }
+        }
+        return;
+    }
 
     // 防止同一窗口重复触发
     if ([objc_getAssociatedObject(self, kOpenedAssocKey) boolValue]) return;
@@ -438,11 +580,13 @@ static void hook_openWin_setQyhbSubType(id self, SEL _cmd, unsigned int subType)
             }
             SEL clickSel = sel_registerName("onOpenBtnClick:");
             if ([self respondsToSelector:clickSel]) {
-                slog(@"执行拆包 onOpenBtnClick: id=%@ delay=%ldms", hbID ?: @"", (long)delayMs);
+                long long ms = elapsedMsForHB(hbID);
+                slog(@"执行拆包 onOpenBtnClick: id=%@ delay=%ldms (+%lldms)", hbID ?: @"", (long)delayMs, ms);
                 @try {
                     ((void (*)(id, SEL, id))objc_msgSend)(self, clickSel, openBtn);
                 } @catch (NSException *e) {
                     slog(@"onOpenBtnClick 异常: %@", e);
+                    finishTrackingHB(hbID);
                 }
             }
         };
@@ -451,14 +595,17 @@ static void hook_openWin_setQyhbSubType(id self, SEL _cmd, unsigned int subType)
         } else {
             doOpen();
         }
-    } else if (isSilent()) {
-        // 状态非 2（已领过/已抢完/过期），静默模式下顺手关闭隐藏窗口
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            SEL closeSel = sel_registerName("_closeRedEnvWindow");
-            if ([self respondsToSelector:closeSel]) {
-                ((void (*)(id, SEL))objc_msgSend)(self, closeSel);
-            }
-        });
+    } else {
+        // 状态非 2（已领过/已抢完/过期），立刻释放跟踪状态以免影响后续手点
+        finishTrackingHB(hbID);
+        if (isSilent()) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                SEL closeSel = sel_registerName("_closeRedEnvWindow");
+                if ([self respondsToSelector:closeSel]) {
+                    ((void (*)(id, SEL))objc_msgSend)(self, closeSel);
+                }
+            });
+        }
     }
 }
 
@@ -466,11 +613,11 @@ static void hook_openWin_setQyhbSubType(id self, SEL _cmd, unsigned int subType)
 
 static void (*orig_resWin_makeKeyWindow)(id, SEL) = NULL;
 static void hook_resWin_makeKeyWindow(id self, SEL _cmd) {
-    if (isEnabled() && isSilent() && isInAutoSnatchWindow(10.0)) {
+    if (isEnabled() && isSilent() && hasActiveAutoSnatch(8.0)) {
         UIWindow *w = (UIWindow *)self;
         w.alpha = 0.0;
         w.hidden = YES;
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.4 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             SEL closeSel = sel_registerName("_closeRedEnvWindow");
             if ([self respondsToSelector:closeSel]) {
                 ((void (*)(id, SEL))objc_msgSend)(self, closeSel);
@@ -483,11 +630,11 @@ static void hook_resWin_makeKeyWindow(id self, SEL _cmd) {
 
 static void (*orig_resWin_makeKeyAndVisible)(id, SEL) = NULL;
 static void hook_resWin_makeKeyAndVisible(id self, SEL _cmd) {
-    if (isEnabled() && isSilent() && isInAutoSnatchWindow(10.0)) {
+    if (isEnabled() && isSilent() && hasActiveAutoSnatch(8.0)) {
         UIWindow *w = (UIWindow *)self;
         w.alpha = 0.0;
         w.hidden = YES;
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.4 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             SEL closeSel = sel_registerName("_closeRedEnvWindow");
             if ([self respondsToSelector:closeSel]) {
                 ((void (*)(id, SEL))objc_msgSend)(self, closeSel);
@@ -511,22 +658,25 @@ static void hook_nav_pushVC(id self, SEL _cmd, UIViewController *vc, BOOL animat
         }
 
         BOOL wasAutoSnatched = NO;
+        long long totalMs = elapsedMsForHB(hbID);
         if (hbID.length > 0) {
-            @synchronized(gHeldBubbleViews) {
-                [gHeldBubbleViews removeObjectForKey:hbID];
-            }
             @synchronized(gSnatchingHongBaoIDs) {
-                if ([gSnatchingHongBaoIDs containsObject:hbID]) {
-                    wasAutoSnatched = YES;
-                    [gSnatchingHongBaoIDs removeObject:hbID];
-                }
+                wasAutoSnatched = [gSnatchingHongBaoIDs containsObject:hbID];
+            }
+            if (wasAutoSnatched) {
+                finishTrackingHB(hbID);
             }
         }
 
         if (wasAutoSnatched) {
             gSnatchedCount += 1;
-            slog(@"抢包成功并到达详情页 id=%@ (本次累计 %ld)", hbID ?: @"", (long)gSnatchedCount);
+            slog(@"抢包成功 id=%@ (总耗时 %lldms, 累计 %ld)", hbID ?: @"", totalMs, (long)gSnatchedCount);
             if (isSilent()) {
+                if (totalMs > 0) {
+                    showTopToast([NSString stringWithFormat:@"🧧 自动抢包完成（%.2fs · 累计 %ld）", totalMs / 1000.0, (long)gSnatchedCount]);
+                } else {
+                    showTopToast([NSString stringWithFormat:@"🧧 自动抢包完成（累计 %ld）", (long)gSnatchedCount]);
+                }
                 // 静默模式不跳转详情页，同时关闭后台拆包窗
                 Class mgrCls = NSClassFromString(@"WWRedEnvelopesMgr");
                 SEL shareSel = sel_registerName("shareInstance");
@@ -542,6 +692,7 @@ static void hook_nav_pushVC(id self, SEL _cmd, UIViewController *vc, BOOL animat
         }
     }
     if (orig_nav_pushVC) orig_nav_pushVC(self, _cmd, vc, animated);
+    bringFabToFront();
 }
 
 #pragma mark - Settings UI & Floating Button
@@ -588,11 +739,11 @@ static void hook_nav_pushVC(id self, SEL _cmd, UIViewController *vc, BOOL animat
     UIViewController *vc = topViewController();
     if (!vc) return;
 
-    NSString *title = [NSString stringWithFormat:@"企微自动抢红包 5.0.16 (已抢 %ld)", (long)gSnatchedCount];
-    NSString *msg = [NSString stringWithFormat:@"状态：%@ | 静默：%@ | 抢自己：%@ | 延迟：%ldms",
+    NSString *title = [NSString stringWithFormat:@"企微抢红包 v2.0 (已抢 %ld)", (long)gSnatchedCount];
+    NSString *msg = [NSString stringWithFormat:@"状态：%@ | 静默：%@ | 提示：%@ | 延迟：%ldms",
                      isEnabled() ? @"开启" : @"关闭",
                      isSilent() ? @"开" : @"关",
-                     isGrabSelf() ? @"开" : @"关",
+                     isToastOn() ? @"开" : @"关",
                      (long)prefDelayMs()];
 
     UIAlertControllerStyle style = ([UIDevice currentDevice].userInterfaceIdiom == UIUserInterfaceIdiomPad)
@@ -609,12 +760,20 @@ static void hook_nav_pushVC(id self, SEL _cmd, UIViewController *vc, BOOL animat
         updateFabAppearance();
     }]];
 
-    [sheet addAction:[UIAlertAction actionWithTitle:isSilent() ? @"🔔 静默模式：开（点此关闭可看拆包动画）" : @"🔕 静默模式：关（点此开启静默抢包）"
+    [sheet addAction:[UIAlertAction actionWithTitle:isSilent() ? @"🔕 静默模式：开（点此关闭看动画）" : @"🔔 静默模式：关（点此开启静默）"
                                               style:UIAlertActionStyleDefault
                                             handler:^(UIAlertAction * _Nonnull action) {
         BOOL next = !isSilent();
         setPrefBool(kPrefSilent, next);
         slog(@"静默模式切换为: %@", next ? @"ON" : @"OFF");
+    }]];
+
+    [sheet addAction:[UIAlertAction actionWithTitle:isToastOn() ? @"💬 顶部成功提示：开" : @"💬 顶部成功提示：关"
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction * _Nonnull action) {
+        BOOL next = !isToastOn();
+        setPrefBool(kPrefToast, next);
+        slog(@"顶部提示切换为: %@", next ? @"ON" : @"OFF");
     }]];
 
     [sheet addAction:[UIAlertAction actionWithTitle:isGrabSelf() ? @"🙋 抢自己发的红包：开" : @"🙅 抢自己发的红包：关"
@@ -723,10 +882,7 @@ static void installFloatingUI(void) {
         [win addGestureRecognizer:triple];
     }
 
-    if (gFabButton.superview != win) {
-        [win addSubview:gFabButton];
-    }
-    [win bringSubviewToFront:gFabButton];
+    bringFabToFront();
     updateFabAppearance();
 }
 
@@ -739,12 +895,13 @@ static void snatch_tweak_init(void) {
         gLogLines = [NSMutableArray array];
         gSnatchingHongBaoIDs = [NSMutableSet set];
         gHeldBubbleViews = [NSMutableDictionary dictionary];
+        gStartTimes = [NSMutableDictionary dictionary];
 
         NSArray *savedSeen = [[NSUserDefaults standardUserDefaults] arrayForKey:kPrefSeenIDs];
         gSeenHongBaoIDs = savedSeen ? [NSMutableSet setWithArray:savedSeen] : [NSMutableSet set];
 
-        slog(@"=== 企微 5.0.16 抢红包插件加载 (enabled=%d silent=%d self=%d delay=%ldms) ===",
-             isEnabled(), isSilent(), isGrabSelf(), (long)prefDelayMs());
+        slog(@"=== 企微 5.0.16 抢红包 v2.0 加载 (enabled=%d silent=%d toast=%d self=%d delay=%ldms) ===",
+             isEnabled(), isSilent(), isToastOn(), isGrabSelf(), (long)prefDelayMs());
 
         int ok = 0;
         ok += hookInstanceMethod(
@@ -787,15 +944,17 @@ static void snatch_tweak_init(void) {
 
         slog(@"Hook 注册完成：%d/10", ok);
 
-        // 等待主窗口就绪后挂载悬浮控制球
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            installFloatingUI();
-        });
+        // 多次保活挂载，确保首次启动闪屏结束后悬浮球依然处于最顶层可点
+        for (NSNumber *sec in @[@2.0, @5.0, @9.0]) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)([sec doubleValue] * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                installFloatingUI();
+            });
+        }
         [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidBecomeActiveNotification
                                                           object:nil
                                                            queue:[NSOperationQueue mainQueue]
                                                       usingBlock:^(NSNotification * _Nonnull note) {
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.4 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
                 installFloatingUI();
             });
         }];

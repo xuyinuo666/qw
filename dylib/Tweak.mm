@@ -24,6 +24,7 @@ static NSString *const kPrefSeenIDs   = @"Snatch_SeenIDs";
 #pragma mark - Global State
 
 static CFAbsoluteTime gLaunchTime = 0;
+static CFAbsoluteTime gLastEnterConvTime = 0;
 static CFAbsoluteTime gLastAutoTriggerTime = 0;
 static __weak id gCurrentConvVC = nil;
 
@@ -193,52 +194,53 @@ static void updateFabAppearance(void) {
 static void triggerSnatchForMessage(id wkMessage, NSString *hbID, NSString *wishing) {
     if (!wkMessage || hbID.length == 0) return;
 
-    dispatch_async(dispatch_get_main_queue(), ^{
-        Class bubbleCls = NSClassFromString(@"WWKConversationRedEnvelopesBubbleView");
-        if (!bubbleCls) {
-            slog(@"错误：WWKConversationRedEnvelopesBubbleView 不存在");
-            return;
-        }
-        id bubbleView = [[bubbleCls alloc] init];
-        if (!bubbleView) return;
-
-        SEL setMsgSel = sel_registerName("setMessage:");
-        SEL setDelSel = sel_registerName("setDelegate:");
-        SEL clickSel  = sel_registerName("tony_onClickHongbaoMessage");
-
-        if ([bubbleView respondsToSelector:setMsgSel]) {
-            ((void (*)(id, SEL, id))objc_msgSend)(bubbleView, setMsgSel, wkMessage);
-        }
-        id convVC = gCurrentConvVC;
-        if (convVC && [bubbleView respondsToSelector:setDelSel]) {
-            ((void (*)(id, SEL, id))objc_msgSend)(bubbleView, setDelSel, convVC);
-        }
-
-        // 持有 bubbleView，防止异步网络回调前被 ARC 释放
-        @synchronized(gHeldBubbleViews) {
-            gHeldBubbleViews[hbID] = bubbleView;
-        }
-        gLastAutoTriggerTime = CFAbsoluteTimeGetCurrent();
-
-        slog(@"触发抢包 id=%@ wishing=%@ convVC=%@", hbID, wishing ?: @"", convVC ? @"有" : @"无");
-
-        if ([bubbleView respondsToSelector:clickSel]) {
-            @try {
-                ((void (*)(id, SEL))objc_msgSend)(bubbleView, clickSel);
-            } @catch (NSException *e) {
-                slog(@"tony_onClickHongbaoMessage 异常: %@", e);
+    // 延迟 50ms 到主线程，确保 WWKMessage 完整构造完毕后再访问其底层 model::Message
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(50 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+        @try {
+            Class bubbleCls = NSClassFromString(@"WWKConversationRedEnvelopesBubbleView");
+            if (!bubbleCls) {
+                slog(@"错误：WWKConversationRedEnvelopesBubbleView 不存在");
+                return;
             }
-        }
+            id bubbleView = [[bubbleCls alloc] init];
+            if (!bubbleView) return;
 
-        // 30 秒兜底释放，避免网络超时导致内存泄漏
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(30.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            SEL setMsgSel = sel_registerName("setMessage:");
+            SEL setDelSel = sel_registerName("setDelegate:");
+            SEL clickSel  = sel_registerName("tony_onClickHongbaoMessage");
+
+            if ([bubbleView respondsToSelector:setMsgSel]) {
+                ((void (*)(id, SEL, id))objc_msgSend)(bubbleView, setMsgSel, wkMessage);
+            }
+            id convVC = gCurrentConvVC;
+            if (convVC && [bubbleView respondsToSelector:setDelSel]) {
+                ((void (*)(id, SEL, id))objc_msgSend)(bubbleView, setDelSel, convVC);
+            }
+
+            // 持有 bubbleView，防止异步网络回调前被 ARC 释放
             @synchronized(gHeldBubbleViews) {
-                [gHeldBubbleViews removeObjectForKey:hbID];
+                gHeldBubbleViews[hbID] = bubbleView;
             }
-            @synchronized(gSnatchingHongBaoIDs) {
-                [gSnatchingHongBaoIDs removeObject:hbID];
+            gLastAutoTriggerTime = CFAbsoluteTimeGetCurrent();
+
+            slog(@"触发抢包 id=%@ wishing=%@ convVC=%@", hbID, wishing ?: @"", convVC ? @"有" : @"无");
+
+            if ([bubbleView respondsToSelector:clickSel]) {
+                ((void (*)(id, SEL))objc_msgSend)(bubbleView, clickSel);
             }
-        });
+
+            // 30 秒兜底释放，避免网络超时导致内存泄漏
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(30.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                @synchronized(gHeldBubbleViews) {
+                    [gHeldBubbleViews removeObjectForKey:hbID];
+                }
+                @synchronized(gSnatchingHongBaoIDs) {
+                    [gSnatchingHongBaoIDs removeObject:hbID];
+                }
+            });
+        } @catch (NSException *e) {
+            slog(@"triggerSnatch 异常: %@", e);
+        }
     });
 }
 
@@ -247,12 +249,95 @@ static void triggerSnatchForMessage(id wkMessage, NSString *hbID, NSString *wish
 static void (*orig_convVC_viewWillAppear)(id, SEL, BOOL) = NULL;
 static void hook_convVC_viewWillAppear(id self, SEL _cmd, BOOL animated) {
     gCurrentConvVC = self;
+    gLastEnterConvTime = CFAbsoluteTimeGetCurrent();
     if (orig_convVC_viewWillAppear) {
         orig_convVC_viewWillAppear(self, _cmd, animated);
     }
 }
 
-#pragma mark - Hook 2: WWKMessage -p_parseHongBaoMessage: (零 ARC 风险、零普通消息开销)
+#pragma mark - Hook 2: WWKMessage -p_parseHongBaoMessage: & -setIsNewAdded:
+
+static void handleRedEnvelopeMessage(id wkMsg, BOOL forceNew) {
+    @try {
+        if (!wkMsg || !isEnabled()) return;
+
+        // 启动前 4 秒为消息列表初始化期，跳过历史消息
+        CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+        if (!forceNew && (now - gLaunchTime < 4.0)) return;
+
+        // 检查是否包含 WWKMessageRedEnvelopes
+        SEL itemsSel = sel_registerName("messageItems");
+        if (![wkMsg respondsToSelector:itemsSel]) return;
+        NSArray *items = ((id (*)(id, SEL))objc_msgSend)(wkMsg, itemsSel);
+        if (![items isKindOfClass:[NSArray class]] || items.count == 0) return;
+
+        id firstItem = items.firstObject;
+        Class hbItemCls = NSClassFromString(@"WWKMessageRedEnvelopes");
+        if (!hbItemCls || ![firstItem isKindOfClass:hbItemCls]) return;
+
+        // 读取 hongbaoID
+        SEL hbIdSel = sel_registerName("hongbaoID");
+        NSString *hbID = [firstItem respondsToSelector:hbIdSel]
+            ? ((id (*)(id, SEL))objc_msgSend)(firstItem, hbIdSel)
+            : nil;
+        if (![hbID isKindOfClass:[NSString class]] || hbID.length == 0) return;
+
+        // 去重检查
+        BOOL alreadySeen = NO;
+        @synchronized(gSeenHongBaoIDs) {
+            alreadySeen = [gSeenHongBaoIDs containsObject:hbID];
+        }
+        if (alreadySeen) return;
+
+        // 刚点进聊天的前 1.2 秒是加载本地历史消息窗口，除非明确标记 isNewAdded，否则跳过并记入已见
+        BOOL isNew = forceNew;
+        SEL newSel = sel_registerName("isNewAdded");
+        if (!isNew && [wkMsg respondsToSelector:newSel]) {
+            isNew = ((BOOL (*)(id, SEL))objc_msgSend)(wkMsg, newSel);
+        }
+        if (!isNew && gLastEnterConvTime > 0 && (now - gLastEnterConvTime < 1.2)) {
+            @synchronized(gSeenHongBaoIDs) {
+                [gSeenHongBaoIDs addObject:hbID];
+            }
+            slog(@"跳过刚进会话的历史红包 id=%@", hbID);
+            return;
+        }
+
+        BOOL sentByMe = NO;
+        SEL sentSel = sel_registerName("isSentByMe");
+        if ([wkMsg respondsToSelector:sentSel]) {
+            sentByMe = ((BOOL (*)(id, SEL))objc_msgSend)(wkMsg, sentSel);
+        }
+
+        NSString *wishing = nil;
+        SEL wishSel = sel_registerName("wishingWording");
+        if ([firstItem respondsToSelector:wishSel]) {
+            wishing = ((id (*)(id, SEL))objc_msgSend)(firstItem, wishSel);
+        }
+
+        if (sentByMe && !isGrabSelf()) {
+            @synchronized(gSeenHongBaoIDs) {
+                [gSeenHongBaoIDs addObject:hbID];
+            }
+            slog(@"跳过自己发的红包 id=%@", hbID);
+            return;
+        }
+
+        // 标记为已见 & 正在自动抢
+        @synchronized(gSeenHongBaoIDs) {
+            [gSeenHongBaoIDs addObject:hbID];
+        }
+        @synchronized(gSnatchingHongBaoIDs) {
+            [gSnatchingHongBaoIDs addObject:hbID];
+        }
+        persistSeenIDs();
+
+        slog(@"发现新红包 id=%@ self=%d new=%d wishing=%@", hbID, sentByMe, isNew, wishing ?: @"");
+        triggerSnatchForMessage(wkMsg, hbID, wishing);
+    } @catch (NSException *e) {
+        slog(@"handleRedEnvelopeMessage 异常: %@", e);
+    }
+}
 
 typedef void (*ParseHBIMP)(id, SEL, const void *);
 static ParseHBIMP orig_parse_hb = NULL;
@@ -261,86 +346,17 @@ static void hook_parse_hb(id self, SEL _cmd, const void *msg) {
     if (orig_parse_hb) {
         orig_parse_hb(self, _cmd, msg);
     }
-    id wkMsg = self;
-    if (!wkMsg || !isEnabled()) return;
+    handleRedEnvelopeMessage(self, NO);
+}
 
-    // 启动前 4 秒为消息列表初始化期，跳过历史消息
-    if (CFAbsoluteTimeGetCurrent() - gLaunchTime < 4.0) return;
-
-    // 检查是否包含 WWKMessageRedEnvelopes
-    SEL itemsSel = sel_registerName("messageItems");
-    if (![wkMsg respondsToSelector:itemsSel]) return;
-    NSArray *items = ((id (*)(id, SEL))objc_msgSend)(wkMsg, itemsSel);
-    if (![items isKindOfClass:[NSArray class]] || items.count == 0) return;
-
-    id firstItem = items.firstObject;
-    Class hbItemCls = NSClassFromString(@"WWKMessageRedEnvelopes");
-    if (!hbItemCls || ![firstItem isKindOfClass:hbItemCls]) return;
-
-    // 读取 hongbaoID
-    SEL hbIdSel = sel_registerName("hongbaoID");
-    NSString *hbID = [firstItem respondsToSelector:hbIdSel]
-        ? ((id (*)(id, SEL))objc_msgSend)(firstItem, hbIdSel)
-        : nil;
-    if (![hbID isKindOfClass:[NSString class]] || hbID.length == 0) return;
-
-    // 去重检查（先查内存集合，避免重复日志）
-    BOOL alreadySeen = NO;
-    @synchronized(gSeenHongBaoIDs) {
-        alreadySeen = [gSeenHongBaoIDs containsObject:hbID];
+static void (*orig_msg_setIsNewAdded)(id, SEL, BOOL) = NULL;
+static void hook_msg_setIsNewAdded(id self, SEL _cmd, BOOL isNew) {
+    if (orig_msg_setIsNewAdded) {
+        orig_msg_setIsNewAdded(self, _cmd, isNew);
     }
-    if (alreadySeen) return;
-
-    // 读取时间与发送者信息
-    unsigned long long msgTime = 0;
-    SEL timeSel = sel_registerName("cleanItemTime");
-    if ([wkMsg respondsToSelector:timeSel]) {
-        msgTime = ((unsigned long long (*)(id, SEL))objc_msgSend)(wkMsg, timeSel);
+    if (isNew) {
+        handleRedEnvelopeMessage(self, YES);
     }
-    if (msgTime > 1000000000000ULL) msgTime /= 1000ULL;
-
-    BOOL sentByMe = NO;
-    SEL sentSel = sel_registerName("isSentByMe");
-    if ([wkMsg respondsToSelector:sentSel]) {
-        sentByMe = ((BOOL (*)(id, SEL))objc_msgSend)(wkMsg, sentSel);
-    }
-
-    NSString *wishing = nil;
-    SEL wishSel = sel_registerName("wishingWording");
-    if ([firstItem respondsToSelector:wishSel]) {
-        wishing = ((id (*)(id, SEL))objc_msgSend)(firstItem, wishSel);
-    }
-
-    // 过滤历史消息（超过 90 秒前的旧红包不抢，同时记入已见集合避免重复判断）
-    long long nowSec = (long long)time(NULL);
-    if (msgTime > 1500000000ULL && llabs(nowSec - (long long)msgTime) > 90) {
-        @synchronized(gSeenHongBaoIDs) {
-            [gSeenHongBaoIDs addObject:hbID];
-        }
-        return;
-    }
-
-    if (sentByMe && !isGrabSelf()) {
-        @synchronized(gSeenHongBaoIDs) {
-            [gSeenHongBaoIDs addObject:hbID];
-        }
-        slog(@"跳过自己发的红包 id=%@", hbID);
-        return;
-    }
-
-    // 标记为已见 & 正在自动抢
-    @synchronized(gSeenHongBaoIDs) {
-        [gSeenHongBaoIDs addObject:hbID];
-    }
-    @synchronized(gSnatchingHongBaoIDs) {
-        [gSnatchingHongBaoIDs addObject:hbID];
-    }
-    persistSeenIDs();
-
-    slog(@"发现新红包 id=%@ self=%d t=%llu delta=%llds", hbID, sentByMe, msgTime,
-         msgTime > 1500000000ULL ? (nowSec - (long long)msgTime) : -1LL);
-
-    triggerSnatchForMessage(wkMsg, hbID, wishing);
 }
 
 #pragma mark - Hook 3: WWRedEnvOpenHongBaoWindow
@@ -738,11 +754,18 @@ static void snatch_tweak_init(void) {
             (IMP *)&orig_convVC_viewWillAppear
         );
 
+        Class msgCls = NSClassFromString(@"WWKMessage");
         ok += hookInstanceMethod(
-            NSClassFromString(@"WWKMessage"),
+            msgCls,
             sel_registerName("p_parseHongBaoMessage:"),
             (IMP)hook_parse_hb,
             (IMP *)&orig_parse_hb
+        );
+        ok += hookInstanceMethod(
+            msgCls,
+            sel_registerName("setIsNewAdded:"),
+            (IMP)hook_msg_setIsNewAdded,
+            (IMP *)&orig_msg_setIsNewAdded
         );
 
         Class openWinCls = NSClassFromString(@"WWRedEnvOpenHongBaoWindow");
@@ -762,7 +785,7 @@ static void snatch_tweak_init(void) {
             (IMP *)&orig_nav_pushVC
         );
 
-        slog(@"Hook 注册完成：%d/9", ok);
+        slog(@"Hook 注册完成：%d/10", ok);
 
         // 等待主窗口就绪后挂载悬浮控制球
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{

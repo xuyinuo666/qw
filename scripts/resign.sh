@@ -55,8 +55,14 @@ EOF
   cp embedded.mobileprovision "$APP/embedded.mobileprovision"
 fi
 
-echo "==> 清理扩展属性"
+echo "==> 清理扩展属性与纯资源 bundle 的残留签名"
 xattr -cr "$APP" 2>/dev/null || true
+# 某些纯资源 .bundle（如 magicbrushres.bundle）带 macOS 格式的 Contents/_CodeSignature，
+# 会导致 macOS codesign 签外层 iOS .app 时报 subcomponent 错误；移除无可执行文件的残留签名
+while IFS= read -r -d '' cs; do
+  rm -rf "$cs"
+done < <(find "$APP" -path "*.bundle/*" -name "_CodeSignature" -type d -print0)
+rm -rf "$APP/_CodeSignature"
 
 echo "==> 1/4 签名所有 dylib"
 while IFS= read -r -d '' f; do
@@ -78,9 +84,17 @@ done < <(find "$APP" -depth -type d -name "*.appex" -print0)
 
 echo "==> 4/4 签名主 App"
 if [ "$MODE" = "adhoc" ]; then
-  codesign --force --sign "$IDENTITY" "$APP"
+  if ! err=$(codesign --force --sign "$IDENTITY" "$APP" 2>&1); then
+    echo "::warning::adhoc 签整包失败（不影响本地自签工具重签）: $err"
+    BIN_NAME="${BIN_NAME:-wework}"
+    echo "==> 回退：仅对主二进制 $BIN_NAME 做 adhoc 签名"
+    codesign --force --sign "$IDENTITY" "$APP/$BIN_NAME"
+  fi
 else
-  codesign --force --sign "$IDENTITY" --entitlements entitlements.plist "$APP"
+  if ! err=$(codesign --force --sign "$IDENTITY" --entitlements entitlements.plist "$APP" 2>&1); then
+    echo "::error::证书签主 App 失败: $err"
+    exit 1
+  fi
 fi
 
 echo "==> 验证签名"

@@ -1,11 +1,18 @@
 name: build-ipa
 
 on:
+  push:
+    branches: [main]
+    paths:
+      - 'dylib/**'
+      - 'scripts/**'
+      - '.github/workflows/build.yml'
   workflow_dispatch:
     inputs:
       ipa_url:
         description: '脱壳企业微信 IPA 的下载地址（直链）'
         required: false
+        default: 'https://github.com/xuyinuo666/qw/releases/download/v5.0.16/_5.0.16.ipa'
       app_binary:
         description: '主二进制文件名（默认自动探测，填了则用填的，如 wework）'
         required: false
@@ -35,7 +42,7 @@ jobs:
         run: |
           URL="${{ inputs.ipa_url }}"
           if [ -z "$URL" ]; then URL="${{ secrets.IPA_URL }}"; fi
-          if [ -z "$URL" ]; then echo "::error::未提供 IPA 地址"; exit 1; fi
+          if [ -z "$URL" ]; then URL="https://github.com/xuyinuo666/qw/releases/download/v5.0.16/_5.0.16.ipa"; fi
           echo "url=$URL" >> "$GITHUB_OUTPUT"
 
       - name: 下载并解压 IPA
@@ -72,7 +79,8 @@ jobs:
           SDK=$(xcrun -sdk iphoneos --show-sdk-path)
           xcrun -sdk iphoneos clang -arch arm64 -dynamiclib -fobjc-arc \
             -isysroot "$SDK" -mios-version-min=13.0 \
-            -framework Foundation -framework UIKit \
+            -install_name @executable_path/libSnatch.dylib \
+            -framework Foundation -framework UIKit -lc++ \
             -o libSnatch.dylib \
             dylib/Tweak.mm dylib/fishhook.c
           file libSnatch.dylib
@@ -82,11 +90,10 @@ jobs:
         run: |
           if ! command -v insert_dylib >/dev/null; then
             git clone --depth 1 https://github.com/Tyilo/insert_dylib /tmp/insert_dylib
-            cd /tmp/insert_dylib
-            cmake . >/dev/null && make >/dev/null
-            sudo cp insert_dylib /usr/local/bin/
+            clang -O2 /tmp/insert_dylib/insert_dylib/main.c -o /tmp/insert_dylib_bin
+            sudo install -m 755 /tmp/insert_dylib_bin /usr/local/bin/insert_dylib
           fi
-          insert_dylib --version || true
+          insert_dylib 2>&1 | head -5 || true
 
       - name: 注入 dylib
         run: |

@@ -62,6 +62,8 @@ static UIViewController *topViewController(void) {
     return top;
 }
 
+static UIWindow *gAlertWindow = nil;
+
 static void showResult(void) {
     writeLogFile(gProbeLog);
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
@@ -69,14 +71,23 @@ static void showResult(void) {
         UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Snatch 注入探测"
                                                                        message:gProbeLog ?: @"(空)"
                                                                 preferredStyle:UIAlertControllerStyleAlert];
-        [alert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
+        [alert addAction:[UIAlertAction actionWithTitle:@"复制日志" style:UIAlertActionStyleDefault handler:^(UIAlertAction * _Nonnull action) {
+            [UIPasteboard generalPasteboard].string = gProbeLog ?: @"";
+            gAlertWindow.hidden = YES;
+            gAlertWindow = nil;
+        }]];
+        [alert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleCancel handler:^(UIAlertAction * _Nonnull action) {
+            gAlertWindow.hidden = YES;
+            gAlertWindow = nil;
+        }]];
         if (vc) {
             [vc presentViewController:alert animated:YES completion:nil];
         } else {
-            UIWindow *w = [[UIWindow alloc] initWithFrame:[UIScreen mainScreen].bounds];
-            w.rootViewController = [UIViewController new];
-            [w makeKeyAndVisible];
-            [w.rootViewController presentViewController:alert animated:YES completion:nil];
+            gAlertWindow = [[UIWindow alloc] initWithFrame:[UIScreen mainScreen].bounds];
+            gAlertWindow.windowLevel = UIWindowLevelAlert + 1;
+            gAlertWindow.rootViewController = [UIViewController new];
+            [gAlertWindow makeKeyAndVisible];
+            [gAlertWindow.rootViewController presentViewController:alert animated:YES completion:nil];
         }
     });
 }

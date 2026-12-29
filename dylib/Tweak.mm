@@ -33,6 +33,7 @@ static NSMutableDictionary<NSString *, id> *gHeldBubbleViews = nil;
 static NSMutableArray<NSString *> *gLogLines = nil;
 static NSInteger gSnatchedCount = 0;
 
+static UIWindow *gFabWindow = nil;
 static UIButton *gFabButton = nil;
 static UIView *gFabDot = nil;
 
@@ -143,30 +144,50 @@ static BOOL hookInstanceMethod(Class cls, SEL sel, IMP newIMP, IMP *outOrigIMP) 
 
 #pragma mark - UI Helpers
 
+static UIWindowScene *activeWindowScene(void) API_AVAILABLE(ios(13.0)) {
+    UIWindowScene *fallback = nil;
+    for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
+        if (![scene isKindOfClass:[UIWindowScene class]]) continue;
+        UIWindowScene *ws = (UIWindowScene *)scene;
+        if (!fallback) fallback = ws;
+        if (scene.activationState == UISceneActivationStateForegroundActive) {
+            return ws;
+        }
+    }
+    return fallback;
+}
+
 static UIWindow *mainAppWindow(void) {
+    if (@available(iOS 13.0, *)) {
+        UIWindowScene *ws = activeWindowScene();
+        if (ws) {
+            for (UIWindow *w in ws.windows) {
+                if (w == gFabWindow || w.hidden) continue;
+                if (w.isKeyWindow && w.rootViewController) return w;
+            }
+            for (UIWindow *w in ws.windows) {
+                if (w == gFabWindow || w.hidden) continue;
+                if (w.windowLevel == UIWindowLevelNormal && w.rootViewController) return w;
+            }
+        }
+    }
     id<UIApplicationDelegate> delegate = [UIApplication sharedApplication].delegate;
     if ([delegate respondsToSelector:@selector(window)]) {
         UIWindow *w = delegate.window;
-        if (w) return w;
-    }
-    if (@available(iOS 13.0, *)) {
-        for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
-            if (scene.activationState != UISceneActivationStateForegroundActive) continue;
-            if (![scene isKindOfClass:[UIWindowScene class]]) continue;
-            UIWindowScene *ws = (UIWindowScene *)scene;
-            for (UIWindow *w in ws.windows) {
-                if (w.isKeyWindow && !w.hidden) return w;
-            }
-            if (ws.windows.firstObject) return ws.windows.firstObject;
-        }
+        if (w && w != gFabWindow) return w;
     }
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
     for (UIWindow *w in [UIApplication sharedApplication].windows) {
-        if (w.isKeyWindow && !w.hidden) return w;
+        if (w == gFabWindow || w.hidden) continue;
+        if (w.isKeyWindow && w.rootViewController) return w;
     }
-    return [UIApplication sharedApplication].windows.firstObject;
+    for (UIWindow *w in [UIApplication sharedApplication].windows) {
+        if (w == gFabWindow || w.hidden) continue;
+        if (w.rootViewController) return w;
+    }
 #pragma clang diagnostic pop
+    return nil;
 }
 
 static UIViewController *topViewController(void) {
@@ -180,8 +201,8 @@ static UIViewController *topViewController(void) {
 
 static void updateFabAppearance(void) {
     dispatch_async(dispatch_get_main_queue(), ^{
-        if (!gFabButton) return;
-        gFabButton.hidden = !isShowFab();
+        if (!gFabWindow || !gFabButton) return;
+        gFabWindow.hidden = !isShowFab();
         gFabDot.backgroundColor = isEnabled()
             ? [UIColor colorWithRed:0.18 green:0.80 blue:0.44 alpha:1.0]
             : [UIColor colorWithWhite:0.6 alpha:1.0];
@@ -632,7 +653,13 @@ static void hook_nav_pushVC(id self, SEL _cmd, UIViewController *vc, BOOL animat
     }]];
 
     [sheet addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
-    [vc presentViewController:sheet animated:YES completion:nil];
+    if (style == UIAlertControllerStyleAlert) {
+        [vc presentViewController:sheet animated:YES completion:nil];
+    } else {
+        sheet.popoverPresentationController.sourceView = vc.view;
+        sheet.popoverPresentationController.sourceRect = CGRectMake(vc.view.bounds.size.width * 0.5, vc.view.bounds.size.height * 0.5, 1, 1);
+        [vc presentViewController:sheet animated:YES completion:nil];
+    }
 }
 
 - (void)handlePan:(UIPanGestureRecognizer *)pan {
@@ -646,14 +673,14 @@ static void hook_nav_pushVC(id self, SEL _cmd, UIViewController *vc, BOOL animat
 
     CGFloat halfW = btn.bounds.size.width * 0.5;
     CGFloat halfH = btn.bounds.size.height * 0.5;
-    center.x = MAX(halfW + 6, MIN(parent.bounds.size.width - halfW - 6, center.x));
-    center.y = MAX(halfH + 44, MIN(parent.bounds.size.height - halfH - 44, center.y));
+    center.x = MAX(halfW + 6.0, MIN(parent.bounds.size.width - halfW - 6.0, center.x));
+    center.y = MAX(halfH + 48.0, MIN(parent.bounds.size.height - halfH - 48.0, center.y));
     btn.center = center;
 
     if (pan.state == UIGestureRecognizerStateEnded || pan.state == UIGestureRecognizerStateCancelled) {
         CGFloat snapX = (center.x < parent.bounds.size.width * 0.5)
-            ? (halfW + 8)
-            : (parent.bounds.size.width - halfW - 8);
+            ? (halfW + 8.0)
+            : (parent.bounds.size.width - halfW - 8.0);
         [UIView animateWithDuration:0.2 animations:^{
             btn.center = CGPointMake(snapX, center.y);
         }];
@@ -668,22 +695,56 @@ static void hook_nav_pushVC(id self, SEL _cmd, UIViewController *vc, BOOL animat
 
 @end
 
-static void installFloatingUI(void) {
-    UIWindow *win = mainAppWindow();
-    if (!win) return;
+@interface SnatchFabWindow : UIWindow
+@end
 
-    if (!gFabButton) {
-        CGFloat size = 42.0;
-        CGRect bounds = win.bounds;
+@implementation SnatchFabWindow
+- (BOOL)canBecomeKeyWindow {
+    return NO;
+}
+- (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
+    UIView *hit = [super hitTest:point withEvent:event];
+    if (self.rootViewController.presentedViewController) {
+        return hit;
+    }
+    // 只拦截悬浮球自身（及其子视图），其余屏幕区域全部透传给底下的企微窗口
+    if (!hit || hit == self || hit == self.rootViewController.view) {
+        return nil;
+    }
+    return hit;
+}
+@end
+
+static void installFloatingUI(void) {
+    if (!gFabWindow) {
+        CGRect screenBounds = [UIScreen mainScreen].bounds;
+        SnatchFabWindow *fw = nil;
+        if (@available(iOS 13.0, *)) {
+            UIWindowScene *ws = activeWindowScene();
+            if (ws) {
+                fw = [[SnatchFabWindow alloc] initWithWindowScene:ws];
+                fw.frame = ws.coordinateSpace.bounds;
+            }
+        }
+        if (!fw) {
+            fw = [[SnatchFabWindow alloc] initWithFrame:screenBounds];
+        }
+        fw.backgroundColor = [UIColor clearColor];
+        fw.windowLevel = UIWindowLevelStatusBar + 1;
+
+        UIViewController *rootVC = [[UIViewController alloc] init];
+        rootVC.view.backgroundColor = [UIColor clearColor];
+
+        CGFloat size = 44.0;
+        CGRect bounds = fw.bounds;
         UIButton *btn = [UIButton buttonWithType:UIButtonTypeCustom];
         btn.frame = CGRectMake(bounds.size.width - size - 8.0, bounds.size.height * 0.65, size, size);
-        btn.backgroundColor = [UIColor colorWithWhite:0.1 alpha:0.65];
+        btn.backgroundColor = [UIColor colorWithWhite:0.1 alpha:0.72];
         btn.layer.cornerRadius = size * 0.5;
         btn.layer.borderWidth = 1.0;
-        btn.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.25].CGColor;
-        btn.layer.zPosition = 9999;
+        btn.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.3].CGColor;
         [btn setTitle:@"🧧" forState:UIControlStateNormal];
-        btn.titleLabel.font = [UIFont systemFontOfSize:20.0];
+        btn.titleLabel.font = [UIFont systemFontOfSize:21.0];
         [btn addTarget:[SnatchMenuController shared] action:@selector(showMenu) forControlEvents:UIControlEventTouchUpInside];
 
         UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:[SnatchMenuController shared] action:@selector(handlePan:)];
@@ -696,21 +757,30 @@ static void installFloatingUI(void) {
         dot.userInteractionEnabled = NO;
         [btn addSubview:dot];
 
+        [rootVC.view addSubview:btn];
+        fw.rootViewController = rootVC;
+
+        gFabWindow = fw;
         gFabButton = btn;
         gFabDot = dot;
 
-        // 三指双击全局呼出菜单（方便隐藏悬浮球后找回）
-        UITapGestureRecognizer *triple = [[UITapGestureRecognizer alloc] initWithTarget:[SnatchMenuController shared] action:@selector(handleTripleTap:)];
-        triple.numberOfTouchesRequired = 3;
-        triple.numberOfTapsRequired = 2;
-        triple.cancelsTouchesInView = NO;
-        [win addGestureRecognizer:triple];
+        // 同时给主窗口挂三指双击全局呼出菜单
+        UIWindow *mainWin = mainAppWindow();
+        if (mainWin) {
+            UITapGestureRecognizer *triple = [[UITapGestureRecognizer alloc] initWithTarget:[SnatchMenuController shared] action:@selector(handleTripleTap:)];
+            triple.numberOfTouchesRequired = 3;
+            triple.numberOfTapsRequired = 2;
+            triple.cancelsTouchesInView = NO;
+            [mainWin addGestureRecognizer:triple];
+        }
+        slog(@"独立透传悬浮窗已挂载");
+    } else if (@available(iOS 13.0, *)) {
+        UIWindowScene *ws = activeWindowScene();
+        if (ws && gFabWindow.windowScene != ws) {
+            gFabWindow.windowScene = ws;
+        }
     }
 
-    if (gFabButton.superview != win) {
-        [win addSubview:gFabButton];
-    }
-    [win bringSubviewToFront:gFabButton];
     updateFabAppearance();
 }
 

@@ -130,7 +130,7 @@ jobs:
           APP_NAME=$(basename "$APP")
           rm -rf Payload && mkdir Payload
           mv "$APP" "Payload/$APP_NAME"
-          zip -1 -qry WeworkSnatch.ipa Payload
+          zip -qry WeworkSnatch.ipa Payload
           ls -lh WeworkSnatch.ipa
 
       - name: 上传 IPA

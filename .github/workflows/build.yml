@@ -108,7 +108,16 @@ jobs:
           otool -L "$BIN_NAME" | grep -i snatch
 
       - name: 重签名
-        run: bash scripts/resign.sh
+        run: |
+          set +e
+          bash scripts/resign.sh > resign.log 2>&1
+          RC=$?
+          cat resign.log
+          if [ "$RC" -ne 0 ]; then
+            TAIL=$(tail -n 12 resign.log | tr '\n' ' ' | sed 's/  */ /g')
+            echo "::error::resign.sh 失败 (rc=$RC): $TAIL"
+            exit "$RC"
+          fi
         env:
           MODE: ${{ inputs.sign_mode }}
           P12_BASE64: ${{ secrets.P12_BASE64 }}
@@ -120,7 +129,7 @@ jobs:
           APP="${{ env.APP }}"
           APP_NAME=$(basename "$APP")
           rm -rf Payload && mkdir Payload
-          cp -R "$APP" "Payload/$APP_NAME"
+          mv "$APP" "Payload/$APP_NAME"
           zip -qry WeworkSnatch.ipa Payload
           ls -lh WeworkSnatch.ipa
 
